@@ -20,6 +20,7 @@ Uso no meu trabalho, no back-office de Manutenção. O encerramento era dividido
 | 1. Script | `python main.py` no terminal, com a planilha baixada no computador |
 | 2. Aplicativo | Interface gráfica, planilha online, Forms integrado, instalador e atualização automática |
 | 3. Layout novo | Tela reorganizada para quem não é da área técnica: cabeçalho e botão principal fixos, só o meio rola |
+| 4. Colagem em bloco | Respostas do Forms entram na planilha numa colagem só, em vez de digitadas célula por célula |
 
 O `main.py` continua funcionando sozinho pela linha de comando; o aplicativo (`app_apontamento.py`) usa ele como motor.
 
@@ -66,7 +67,9 @@ A tela foi reorganizada em três faixas, para que o botão principal esteja semp
 
 **1. Puxa as respostas do Forms para a planilha** (opcional, antes de encerrar)
 - Lê as respostas novas do formulário e baixa a planilha de respostas como backup
-- Copia para a planilha online em bloco e confere célula por célula na barra de fórmulas; o que não bateu é digitado de novo
+- **Cola todas as respostas novas de uma vez** (até 100 linhas por colagem): põe o bloco na área de transferência, aperta Ctrl+V de verdade e devolve depois o que a pessoa tinha copiado
+- Confere a primeira e a última linha coladas (ID, chamado, horários e última coluna). Se a colagem saiu deslocada, desfaz com Ctrl+Z e confere que a área ficou limpa; se não colou nada, não desfaz (para não apagar o bloco anterior)
+- Se a colagem não der certo, digita linha por linha, conferindo cada célula na barra de fórmulas e redigitando o que o Excel perdeu
 - Confirma na própria planilha aberta que cada linha ficou completa. Linha pela metade é limpa e não conta como copiada
 - **Só apaga do Forms o que foi confirmado na planilha.** "Excluir todas as respostas" só é usado se todas estiverem confirmadas, e isso é conferido de novo logo antes de confirmar a exclusão; senão apaga uma a uma
 - Compara os backups com a planilha e avisa respostas faltando, linhas diferentes do que veio do Forms, IDs repetidos ou linhas estranhas
@@ -101,6 +104,7 @@ A tela foi reorganizada em três faixas, para que o botão principal esteja semp
 - **Erro em um chamado não derruba o lote**: o motivo vai para a planilha, para o relatório e para um print da tela
 - **"Parar após este chamado"** termina o chamado em andamento antes de parar; clicar em "Encerrar" de novo retoma normalmente
 - **Erro na tela não trava o programa**: é registrado em `erros_tela.log` e os botões voltam a funcionar
+- **Por que Ctrl+V de verdade**: o Excel Online ignora colagem criada pela própria página (evento sintético); só aceita a que vem do teclado. A primeira versão da colagem caía sempre na digitação por causa disso
 - **Não digita senha**: o login é feito uma vez, pela pessoa, e a sessão fica salva no perfil do navegador
 
 ---
@@ -181,6 +185,7 @@ python main.py caminho\planilha.xlsx # usa um arquivo local
 - Roda um chamado por vez, com o navegador visível
 - Sem modo de simulação: rodar **encerra os chamados de verdade**
 - A escrita na planilha online depende da interface do Excel Online; mudanças nela podem exigir ajustes
+- Durante a colagem, a área de transferência do Windows é usada por um instante
 
 ## Estrutura
 

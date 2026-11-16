@@ -661,7 +661,7 @@ def baixar_quando_salvar(context, url: str, pronto, notificar=None, parado=None,
 
 
 COLAR_EM_BLOCO = True          # cola as respostas novas em blocos em vez de digitar uma por uma
-TAMANHO_BLOCO_COLAR = 25
+TAMANHO_BLOCO_COLAR = 100        # 90 respostas = uma colagem só (se der errado, desfaz e digita)
 
 
 def letra_coluna_status(caminho, aba: str) -> str:
@@ -1098,14 +1098,62 @@ class EscritorStatusOnline:
         ok, _ = self.ler_esperando(f"{coluna_inicial}{linha}", lambda v: not limpo(v))
         return ok
 
-    JS_COLAR = r"""(texto) => {
-        // "cola" o texto no Excel (mesmo efeito do Ctrl+V), sem usar a área de transferência do Windows
-        const alvo = document.activeElement || document.body;
-        const dados = new DataTransfer();
-        dados.setData("text/plain", texto);
-        const ev = new ClipboardEvent("paste", {clipboardData: dados, bubbles: true, cancelable: true});
-        return alvo.dispatchEvent(ev) ? "ignorado" : "tratado";
-    }"""
+    def _por_na_area_de_transferencia(self, texto: str):
+        """
+        Põe `texto` na área de transferência. Devolve (ok, texto_que_estava_antes, motivo).
+        No Windows usa a área de transferência do sistema; fora dele, a do navegador.
+        """
+        try:
+            import win32clipboard
+            import win32con
+        except ImportError:
+            win32clipboard = None
+        if win32clipboard is not None:
+            for tentativa in range(10):                 # outro programa pode estar usando: tenta de novo
+                try:
+                    win32clipboard.OpenClipboard()
+                except Exception as erro:
+                    ultimo = erro
+                    time.sleep(0.2)
+                    continue
+                try:
+                    try:
+                        anterior = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                    except Exception:
+                        anterior = None
+                    win32clipboard.EmptyClipboard()
+                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, texto)
+                    return True, anterior, ""
+                except Exception as erro:
+                    return False, None, f"não consegui usar a área de transferência ({resumir_erro(erro)})"
+                finally:
+                    try:
+                        win32clipboard.CloseClipboard()
+                    except Exception:
+                        pass
+            return False, None, f"a área de transferência estava ocupada ({resumir_erro(ultimo)})"
+        try:
+            self.page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+            self.page.evaluate("t => navigator.clipboard.writeText(t)", texto)
+            return True, None, ""
+        except Exception as erro:
+            return False, None, f"não consegui usar a área de transferência ({resumir_erro(erro)})"
+
+    def _devolver_area_de_transferencia(self, anterior) -> None:
+        """Devolve o que a pessoa tinha copiado antes (só texto)."""
+        if anterior is None:
+            return
+        try:
+            import win32clipboard
+            import win32con
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, anterior)
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            pass
 
     def colar_linhas(self, linha: int, linhas_valores: list, coluna_inicial: str = "B") -> str:
         """
@@ -1132,18 +1180,32 @@ class EscritorStatusOnline:
             texto = texto_para_celula(texto, limite=500).replace("\t", " ").replace("\n", " ")
             return (("'" if como_texto else "") + texto) if texto else ""
         tsv = "\r\n".join("\t".join(celula(t, c) for t, c in valores) for valores in linhas_valores)
-        frame = self._frame_excel()
+        # O Excel Online só aceita colagem que vem do teclado de verdade (um "colar" criado pela
+        # página é ignorado). Então: põe o bloco na área de transferência e aperta Ctrl+V.
+        ok, anterior, motivo = self._por_na_area_de_transferencia(tsv)
+        if not ok:
+            self.motivo_erro = motivo
+            return "erro"
         try:
-            resposta = (frame or self.page).evaluate(self.JS_COLAR, tsv)
-        except Exception as erro:
-            self.motivo_erro = f"não deu para colar ({resumir_erro(erro)})"
-            return "erro"
-        if resposta != "tratado":
-            self.motivo_erro = "o Excel não aceitou colar"
-            return "erro"
-        self.page.wait_for_timeout(1500)
+            if not self.foco_na_planilha():
+                self.motivo_erro = "o cursor não voltou para a planilha"
+                return "erro"
+            self.page.keyboard.press("Control+V")
+            self.page.wait_for_timeout(1500)
+        finally:
+            self._devolver_area_de_transferencia(anterior)
         if self._dialogo_aberto():
             self._destravar()
+        primeiro = texto_para_celula(linhas_valores[0][0][0], limite=500).strip()
+        ok, lido = self.ler_esperando(f"{coluna_inicial}{linha}", lambda v: limpo(v) == primeiro, segundos=6.0)
+        if not ok:
+            if self._area_vazia(linha, coluna_inicial):
+                # nada foi colado: NÃO usa Ctrl+Z (desfaria o bloco anterior, que já estava certo)
+                self.motivo_erro = "o Excel não colou nada"
+                return "erro"
+            self.motivo_erro = f"depois de colar, {coluna_inicial}{linha} ficou {lido!r} (esperado {primeiro!r})"
+            self._desfazer_colagem(linha, coluna_inicial)
+            return "erro"
         inicio = column_index_from_string(coluna_inicial)
         # confere 1ª e última linha: ID (B), SGM (E), início (J), fim (K) e a última coluna preenchida
         for n_linha, valores in ((linha, linhas_valores[0]), (ultima_linha, linhas_valores[-1])):
@@ -1163,13 +1225,26 @@ class EscritorStatusOnline:
                     return "erro"
         return "ok"
 
+    def _area_vazia(self, linha: int, coluna_inicial: str) -> bool:
+        """
+        A célula da colagem, a da direita e a de baixo estão vazias? (se a colagem saiu
+        deslocada, alguma delas tem conteúdo). None (não deu para ler) conta como "não vazia".
+        """
+        from openpyxl.utils import column_index_from_string, get_column_letter
+        direita = get_column_letter(column_index_from_string(coluna_inicial) + 1)
+        for celula in (f"{coluna_inicial}{linha}", f"{direita}{linha}", f"{coluna_inicial}{linha + 1}"):
+            ok, _ = self.ler_esperando(celula, lambda v: not (v or "").strip(), segundos=1.5)
+            if not ok:
+                return False
+        return True
+
     def _desfazer_colagem(self, linha: int, coluna_inicial: str) -> None:
-        """Ctrl+Z da colagem e confere que a 1ª linha voltou a ficar vazia."""
+        """Ctrl+Z da colagem e confere que a área voltou a ficar vazia."""
         try:
             self.ir_para(f"{coluna_inicial}{linha}")
             self.page.keyboard.press("Control+Z")
             self.page.wait_for_timeout(1500)
-            ok, _ = self.ler_esperando(f"{coluna_inicial}{linha}", lambda v: not (v or "").strip())
+            ok = self._area_vazia(linha, coluna_inicial)
             if not ok:
                 self.motivo_erro += " — e não consegui desfazer: confira essas linhas na planilha"
                 self.colagem_ficou = True
