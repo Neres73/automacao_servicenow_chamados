@@ -21,6 +21,7 @@ Uso no meu trabalho, no back-office de Manutenção. O encerramento era dividido
 | 2. Aplicativo | Interface gráfica, planilha online, Forms integrado, instalador e atualização automática |
 | 3. Layout novo | Tela reorganizada para quem não é da área técnica: cabeçalho e botão principal fixos, só o meio rola |
 | 4. Colagem em bloco | Respostas do Forms entram na planilha numa colagem só, em vez de digitadas célula por célula |
+| 5. Rodada do Forms | Opção de encerrar só os chamados puxados na rodada; término real no dia do fechamento; Aceitar confirmado antes de seguir |
 
 O `main.py` continua funcionando sozinho pela linha de comando; o aplicativo (`app_apontamento.py`) usa ele como motor.
 
