@@ -83,6 +83,8 @@ A tela foi reorganizada em três faixas, para que o botão principal esteja semp
 - Busca a tarefa (MAN) do chamado e **confere se o técnico atribuído é o mesmo da planilha**; se não for, não mexe
 - Executa só as etapas que faltam: Aceitar → Start Work → Retomar Trabalho → Não aplicar material
 - Preenche início e término reais e as informações de fechamento, e clica em **Encerrado Concluído**
+- Depois de Aceitar, espera o ServiceNow confirmar e o Start Work / Retomar aparecer antes de seguir (antes olhava a tela velha e pulava o Start Work)
+- O término real vai com a data do dia do fechamento e a hora do fim do atendimento (nunca no futuro); atendimento de fim de semana mantém a data dele
 
 **4. Escreve o resultado na planilha**, numa coluna "Status" que começa sempre por uma palavra-chave:
 
@@ -92,6 +94,8 @@ A tela foi reorganizada em três faixas, para que o botão principal esteja semp
 | `CORRIGIR - <motivo>` | Dado da planilha precisa de ajuste (ex.: técnico diferente) |
 | `ERRO - <motivo>` | Falhou no ServiceNow; entra de novo na próxima execução |
 | `REPETIDO - mesmo SGM da linha N` | Lançamento duplicado |
+
+**Só os puxados nesta rodada** (opcional, com o Forms ligado): encerra apenas os chamados que vieram do Forms agora; os que ficaram com ERRO ou CORRIGIR de rodadas anteriores esperam.
 
 **Varredura** (opcional): reabre todos os chamados a partir da linha inicial, inclusive os que já estão OK, para revisar o que ficou aberto.
 

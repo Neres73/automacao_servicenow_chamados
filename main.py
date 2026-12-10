@@ -72,6 +72,13 @@ PRIMEIRO_ID_COPIADO_PELO_PROGRAMA = 27269
 # 🔧 AJUSTE AQUI — a data de atendimento pode ser até N dias antes do envio do formulário
 # (coluna "Hora de início"); mais que isso costuma ser dia/mês trocado na digitação.
 MAX_DIAS_ATENDIMENTO_ANTES_DO_ENVIO = 31
+# 🔧 AJUSTE AQUI — o BI da equipe conta os chamados pela data do TÉRMINO REAL. Com True, o
+# término real vai com o DIA EM QUE O PROGRAMA ENCERRA (com a hora informada pelo técnico);
+# o início real continua com o dia e a hora do atendimento. Com False, os dois vão com o dia
+# do atendimento.
+# Exceção: atendimento no sábado ou domingo (ninguém roda o programa) fica com o término no
+# próprio dia, para continuar na semana dele.
+TERMINO_NO_DIA_DO_FECHAMENTO = True
 
 # 🔧 AJUSTE AQUI — horário usado quando a planilha diz "Dia inteiro"
 HORARIO_DIA_INTEIRO = {"inicio": "07:00", "termino": "15:48"}
@@ -224,7 +231,7 @@ def normalizar_sgm(valor):
     if encontrados:
         return f"SGM{int(encontrados[0]):07d}", None
     m = re.match(r"0*(\d{1,7})(?!\d)", compacto)
-    if m and re.fullmatch(r"\d+[A-Z]*", compacto):   # número com sobra de texto: '0875625NO'
+    if m and re.fullmatch(r"\d+[A-Z]*", compacto):   # número com sobra de texto: '0001234NO'
         return f"SGM{int(m.group(1)):07d}", None
     return None, f"SGM '{valor}' fora do formato esperado (SGM + 7 dígitos)"
 
@@ -317,6 +324,33 @@ def normalizar_data(valor, invertida: bool = True):
 
 def formatar_data_hora_servicenow(valor: datetime) -> str:
     return valor.strftime("%d/%m/%Y %H:%M:%S")
+
+
+def termino_para_servicenow(inicio_real: str, termino_real: str, agora: datetime = None) -> str:
+    """
+    Término real que vai para o ServiceNow (ver TERMINO_NO_DIA_DO_FECHAMENTO): o dia de hoje
+    com a hora do fim do atendimento. Se essa hora ainda não chegou, usa a hora atual (o
+    ServiceNow não aceita término no futuro). Mantém o término do atendimento quando o
+    atendimento foi no sábado ou domingo (fica na semana dele) ou quando ficaria antes do
+    início (atendimento hoje, mais tarde).
+    """
+    if not TERMINO_NO_DIA_DO_FECHAMENTO or not termino_real:
+        return termino_real
+    fmt = "%d/%m/%Y %H:%M:%S"
+    try:
+        termino = datetime.strptime(termino_real, fmt)
+        inicio = datetime.strptime(inicio_real, fmt) if inicio_real else None
+    except ValueError:
+        return termino_real
+    if termino.weekday() >= 5:              # sábado (5) ou domingo (6): fica no dia do atendimento
+        return termino_real
+    agora = (agora or datetime.now()).replace(microsecond=0)
+    novo = datetime.combine(agora.date(), termino.time())
+    if novo > agora:
+        novo = agora
+    if inicio and novo <= inicio:
+        return termino_real
+    return formatar_data_hora_servicenow(novo)
 
 
 def nomes_conferem(nome_planilha: str, valor_servicenow: str) -> bool:
@@ -487,6 +521,24 @@ def ler_itens_da_planilha(caminho_arquivo, notificar=notificar_no_terminal, aba:
             "status_atual": status_atual,
         })
     return itens
+
+
+def normalizar_id(valor) -> str:
+    """ID do Forms como texto: 27300, "27300" e 27300.0 viram "27300"."""
+    s = texto_limpo(valor)
+    return s[:-2] if s.endswith(".0") else s
+
+
+def filtrar_rodada(itens, ids) -> list:
+    """
+    Deixa só as linhas das respostas puxadas do Forms nesta rodada (`ids`). As linhas já
+    resolvidas (OK / REPETIDO) continuam, para o programa ainda achar chamado repetido.
+    Com `ids` None, devolve tudo.
+    """
+    if ids is None:
+        return itens
+    ids = {normalizar_id(i) for i in ids}
+    return [i for i in itens if i["ja_concluido"] or normalizar_id(i.get("id")) in ids]
 
 
 def status_ja_resolvido(texto) -> bool:
@@ -1743,7 +1795,16 @@ def preencher_etapas_man(page, alvo, item: dict) -> None:
 
     validar_tecnico_assignado(alvo, item["tecnico"])
 
-    clicar_se_existir(alvo, loc_aceitar, "Aceitar", page=page)
+    if clicar_se_existir(alvo, loc_aceitar, "Aceitar", page=page):
+        # o Aceitar recarrega a tela: espera o botão sumir (ServiceNow confirmou) e o Start Work /
+        # Retomar aparecer — antes o programa olhava a tela velha, não via o Start Work e pulava
+        aguardar_transicao_de_estado(alvo, loc_aceitar, "Aceitar", page=page)
+        for _ in range(40):                    # até ~10 s
+            if loc_start_work.count() or loc_retomar.count() or loc_nao_aplicar.count():
+                break
+            alvo.wait_for_timeout(250)
+        fechar_popup_chamados_pausados(page)
+        print("  Aceitar confirmado.")
 
     if clicar_se_existir(alvo, loc_start_work, "Start Work", page=page):
         aguardar_transicao_de_estado(alvo, loc_start_work, "Start Work", page=page, obrigatorio=True)
@@ -1758,7 +1819,8 @@ def preencher_etapas_man(page, alvo, item: dict) -> None:
     alvo.locator("span.tab_caption_text:text-is('Real')").first.click()
     aguardar_pagina(alvo, SELETOR_CAMPO_INICIO_REAL, estado="attached")
     preencher_campo_oculto_servicenow(alvo, "input[id='wm_task.work_start']", item["inicio_real"])
-    preencher_campo_oculto_servicenow(alvo, "input[id='wm_task.work_end']", item["termino_real"])
+    termino_real = termino_para_servicenow(item["inicio_real"], item["termino_real"])
+    preencher_campo_oculto_servicenow(alvo, "input[id='wm_task.work_end']", termino_real)
 
     # --- Aba "Informações de Fechamento" ---
     fechar_popup_chamados_pausados(page)
@@ -1779,7 +1841,9 @@ def preencher_etapas_man(page, alvo, item: dict) -> None:
     loc_close_complete.click()
     aguardar_transicao_de_estado(alvo, loc_close_complete, "Encerrado Concluído", segundos=15)
     aguardar_pagina(alvo)
-    print(f"  Início real: {item['inicio_real']} | Término real: {item['termino_real']} preenchidos e encerrado.")
+    print(f"  Início real: {item['inicio_real']} | Término real: {termino_real}"
+          + (f" (atendimento terminou {item['termino_real']})" if termino_real != item["termino_real"] else "")
+          + " preenchidos e encerrado.")
 
 
 # ============================================================================
@@ -2684,7 +2748,8 @@ def puxar_do_forms(notificar=notificar_no_terminal, parar=None, url_forms: str =
 # EXECUÇÃO
 # ============================================================================
 def executar(caminho_planilha=None, notificar=notificar_no_terminal, parar=None, online: bool = False,
-             url_online: str = None, aba: str = None, linha_inicial: int = None, varredura: bool = False) -> dict:
+             url_online: str = None, aba: str = None, linha_inicial: int = None, varredura: bool = False,
+             somente_ids=None) -> dict:
     """
     Processa a planilha inteira. `parar` (threading.Event) interrompe ENTRE um
     chamado e outro — nunca deixa um chamado pela metade.
@@ -2714,6 +2779,10 @@ def executar(caminho_planilha=None, notificar=notificar_no_terminal, parar=None,
 
         itens = ler_itens_da_planilha(local, notificar, aba=aba if online else None,
                                       linha_inicial=linha_inicial if online else None)
+        if somente_ids is not None and not varredura:
+            # "Encerrar só os puxados nesta rodada": as outras linhas (ERRO/CORRIGIR antigas) ficam como estão
+            itens = filtrar_rodada(itens, somente_ids)
+            print(f"Só as {len(set(somente_ids))} resposta(s) puxadas do Forms nesta rodada.")
         resumo = resumo_da_planilha(itens, varredura=varredura)
         if varredura:
             print(f"VARREDURA: conferindo na tela todas as linhas a partir da {linha_inicial}.")
@@ -2842,6 +2911,315 @@ def executar(caminho_planilha=None, notificar=notificar_no_terminal, parar=None,
     if caminho_relatorio:
         print(f"Relatório: {caminho_relatorio}")
     return final
+
+
+# ============================================================================
+# CORREÇÃO DO TÉRMINO REAL DOS CHAMADOS JÁ ENCERRADOS
+# ============================================================================
+# 🔧 AJUSTE AQUI — só mexe em chamados encerrados a partir deste dia (antes dele, o término já
+# ficava no dia do fechamento e está certo)
+CORRIGIR_ENCERRADOS_DESDE = datetime(2026, 11, 10)
+FUSO_HORAS = -3                     # horário de Brasília (sem horário de verão): a API devolve em UTC
+STATUS_TERMINO_CORRIGIDO = "término corrigido"
+STATUS_TERMINO_CONFERIDO = "término conferido"     # encerrado desde a data acima e o término já estava certo
+
+
+def _na_pagina(page, funcao, *args, tentativas: int = 6, **kw):
+    """
+    Roda `funcao` (page.evaluate / page.wait_for_function...) e, se a página recarregar no meio
+    ("Execution context was destroyed" — o ServiceNow recarrega depois do Salvar), espera a
+    página nova carregar e tenta de novo.
+    """
+    for tentativa in range(tentativas):
+        try:
+            return funcao(*args, **kw)
+        except Exception as erro:
+            texto = str(erro)
+            if tentativa == tentativas - 1 or not ("context was destroyed" in texto or "navigat" in texto
+                                                   or "Target closed" in texto or "frame was detached" in texto
+                                                   or "ERR_ABORTED" in texto):
+                raise
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
+
+
+def _api_para_local(valor):
+    """'2026-11-10 17:37:00' (UTC, como a API devolve) -> datetime no horário de Brasília."""
+    if isinstance(valor, dict):
+        valor = valor.get("value")
+    if not valor:
+        return None
+    try:
+        return datetime.strptime(str(valor)[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=FUSO_HORAS)
+    except ValueError:
+        return None
+
+
+def _campo(tarefa, nome, chave="display_value"):
+    v = tarefa.get(nome)
+    return (v.get(chave) or "") if isinstance(v, dict) else str(v or "")
+
+
+def consultar_tarefas_encerradas(page, sgms: list) -> dict:
+    """
+    Só leitura: {sgm: [{"man", "sys_id", "estado", "fechado", "inicio", "termino"}]} com as datas já
+    no horário de Brasília. Levanta erro se a consulta não for permitida.
+    """
+    saida = {}
+    sgms = sorted({s for s in sgms if s.startswith("SGM")})
+    for i in range(0, len(sgms), 40):
+        query = "parent.numberIN" + ",".join(sgms[i:i + 40])
+        resposta = _na_pagina(page, page.evaluate,
+            """async (query) => {
+                const token = window.g_ck || (window.NOW && window.NOW.g_ck) || '';
+                const url = '/api/now/table/wm_task?sysparm_display_value=all&sysparm_limit=1000'
+                          + '&sysparm_fields=number,sys_id,state,parent.number,closed_at,work_start,work_end'
+                          + '&sysparm_query=' + encodeURIComponent(query);
+                try {
+                    const r = await fetch(url, {headers: {'Accept': 'application/json', 'X-UserToken': token},
+                                                credentials: 'same-origin'});
+                    if (!r.ok) return {erro: 'HTTP ' + r.status};
+                    return await r.json();
+                } catch (e) { return {erro: String(e)}; }
+            }""", query)
+        if not isinstance(resposta, dict) or "result" not in resposta:
+            raise RuntimeError("o ServiceNow não deixou consultar as datas dos chamados ("
+                               + str(resposta.get("erro") if isinstance(resposta, dict) else resposta) + ")")
+        for t in resposta["result"]:
+            pai = _campo(t, "parent.number")
+            saida.setdefault(pai, []).append({
+                "man": _campo(t, "number"), "sys_id": _campo(t, "sys_id", "value"),
+                "estado": _campo(t, "state"), "fechado": _api_para_local(t.get("closed_at")),
+                "inicio": _api_para_local(t.get("work_start")), "termino": _api_para_local(t.get("work_end"))})
+    return saida
+
+
+def ler_termino_atual(page, sys_id: str):
+    """Término real gravado agora no ServiceNow (só leitura), no horário de Brasília."""
+    resposta = _na_pagina(page, page.evaluate,
+        """async (sysId) => {
+            const token = window.g_ck || (window.NOW && window.NOW.g_ck) || '';
+            const r = await fetch('/api/now/table/wm_task/' + sysId + '?sysparm_fields=work_end',
+                                  {headers: {'Accept': 'application/json', 'X-UserToken': token},
+                                   credentials: 'same-origin'});
+            if (!r.ok) return null;
+            return (await r.json()).result.work_end;
+        }""", sys_id)
+    return _api_para_local(resposta)
+
+
+def termino_correto(tarefa):
+    """Término que a tarefa encerrada deveria ter (mesma regra de agora), ou None se não muda."""
+    if not (tarefa["fechado"] and tarefa["termino"]):
+        return None
+    fmt = "%d/%m/%Y %H:%M:%S"
+    inicio = formatar_data_hora_servicenow(tarefa["inicio"]) if tarefa["inicio"] else ""
+    atual = formatar_data_hora_servicenow(tarefa["termino"])
+    novo = termino_para_servicenow(inicio, atual, agora=tarefa["fechado"])
+    return None if novo == atual else datetime.strptime(novo, fmt)
+
+
+def _esperar_formulario(page) -> bool:
+    """Espera o formulário da tarefa montar; devolve se o campo Término real está nele."""
+    if sessao_expirou(page):
+        raise SessaoExpirada()
+    _na_pagina(page, page.wait_for_function,
+               "() => window.g_form && g_form.getTableName && g_form.getTableName() === 'wm_task'", timeout=30000)
+    return bool(_na_pagina(page, page.evaluate, "() => g_form.hasField('work_end')"))
+
+
+def abrir_tarefa_na_exibicao_padrao(page, sys_id: str) -> None:
+    """
+    Abre a tarefa na "Exibição padrão" (a que tem a aba Real). Outras exibições, como a
+    "dispatchworkspace", não têm o Término real — e o ServiceNow guarda a última exibição usada.
+    """
+    base = f"{SERVICENOW_URL}/wm_task.do?sys_id={sys_id}"
+    for sufixo in ("&sysparm_view=", "&sysparm_view=default"):
+        _na_pagina(page, page.goto, base + sufixo, wait_until="domcontentloaded")
+        if _esperar_formulario(page):
+            return
+    try:                                   # o mesmo que botão direito › Exibição › Exibição padrão
+        try:
+            page.evaluate("() => switchView('section', 'wm_task', '')")
+        except Exception:
+            pass                           # a troca de exibição recarrega a página: é esperado
+        page.wait_for_timeout(1500)
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+        if _esperar_formulario(page):
+            return
+    except Exception:
+        pass
+    raise RuntimeError("o Término real não aparece na tela do chamado — no ServiceNow, clique com o botão "
+                       "direito em Salvar › Exibição › Exibição padrão e rode a correção de novo")
+
+
+def gravar_termino(page, tarefa, novo: datetime) -> None:
+    """Abre a tarefa, troca SÓ o término real, clica em Salvar e confere pela consulta."""
+    abrir_tarefa_na_exibicao_padrao(page, tarefa["sys_id"])
+    texto = formatar_data_hora_servicenow(novo)
+    resposta = _na_pagina(page, page.evaluate,
+        """(valor) => {
+            if (!g_form.hasField('work_end')) return 'o campo Término real não está nesta tela (visão: ' +
+                ((document.querySelector('input[name=sysparm_view]') || {}).value || 'padrão') + ')';
+            // não pergunta ao formulário se o campo está bloqueado (essa resposta veio errada no ServiceNow
+            // da equipe); quem decide é a conferência depois de salvar
+            g_form.setValue('work_end', valor);
+            return g_form.getValue('work_end') ? '' : 'o ServiceNow não aceitou a nova data no campo Término real';
+        }""", texto)
+    if resposta:
+        raise RuntimeError(resposta)
+    fechar_popup_chamados_pausados(page)
+    botao = page.locator("#sysverb_update_and_stay, button:text-is('Salvar')").first
+    if botao.count():
+        botao.click(timeout=5000)
+    else:
+        _na_pagina(page, page.evaluate, "() => gsftSubmit(null, g_form.getFormElement(), 'sysverb_update_and_stay')")
+    # o Salvar recarrega a tela: espera a página nova antes de consultar
+    page.wait_for_timeout(2000)
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
+        _esperar_formulario(page)
+    except SessaoExpirada:
+        raise
+    except Exception:
+        pass
+    for _ in range(10):                                 # o salvar pode levar uns segundos
+        gravado = ler_termino_atual(page, tarefa["sys_id"])
+        if gravado and abs((gravado - novo).total_seconds()) < 60:
+            return
+        page.wait_for_timeout(1000)
+    msg = ler_mensagens_erro_servicenow(page)
+    raise RuntimeError("o ServiceNow não gravou o novo término"
+                       + (f" — diz: {msg}" if msg else f" (continua {gravado:%d/%m/%Y %H:%M})" if gravado else ""))
+
+
+def corrigir_terminos(notificar=notificar_no_terminal, parar=None, url_online: str = None, aba: str = None,
+                      linha_inicial: int = None, confirmar_primeiro=None) -> dict:
+    """
+    Linhas com "OK - encerrado" a partir de `linha_inicial`: põe o término real no dia em que o
+    chamado foi encerrado (mesma regra de termino_para_servicenow, inclusive fim de semana).
+    Só mexe em tarefas encerradas desde CORRIGIR_ENCERRADOS_DESDE. Depois do 1º chamado corrigido,
+    `confirmar_primeiro(texto)` decide se continua.
+    """
+    from playwright.sync_api import sync_playwright
+    criar_pastas()
+    url_online = url_online or PLANILHA_ONLINE_URL
+    aba = aba or ABA_PLANILHA_ONLINE
+    linha_inicial = linha_inicial or LINHA_INICIAL_PADRAO
+    resultados, a_anotar, nao_anotados = [], [], []
+    interrompido = sessao_caiu = False
+    local = None
+    with sync_playwright() as p:
+        context = abrir_navegador(p)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.on("dialog", lambda dialog: dialog.accept())
+        try:
+            print("Baixando a planilha online...")
+            local = baixar_planilha_online(context, url_online)
+            itens = ler_itens_da_planilha(local, notificar, aba=aba, linha_inicial=linha_inicial)
+            alvo = [i for i in itens
+                    if sem_acento(i.get("status_atual") or "").startswith("ok - encerrado")
+                    and STATUS_TERMINO_CORRIGIDO not in (i.get("status_atual") or "")
+                    and STATUS_TERMINO_CONFERIDO not in (i.get("status_atual") or "")
+                    and i["sgm"].startswith("SGM")]
+            print(f"{len(alvo)} linha(s) com \"OK - encerrado\" a partir da linha {linha_inicial}.")
+            notificar("inicio", total=len(alvo), pulados=0, invalidos=0, repetidos=0)
+            if not alvo:
+                return {"contagem": {"ok": 0, "ja_encerrado": 0, "erro": 0}, "relatorio": None,
+                        "interrompido": False, "sessao_expirada": False, "nao_anotados": []}
+            if not entrar_no_servicenow(page, notificar):
+                raise SessaoExpirada()
+            print("Consultando no ServiceNow quando cada chamado foi encerrado (só leitura)...")
+            tarefas = consultar_tarefas_encerradas(page, [i["sgm"] for i in alvo])
+            corrigidos = falhas_seguidas = 0
+            for n, item in enumerate(alvo, 1):
+                if parar is not None and parar.is_set():
+                    interrompido = True
+                    break
+                notificar("item_inicio", n=n, total=len(alvo), sgm=item["sgm"], linha=item["linha"])
+                resultado, motivo, texto_log = "ja_encerrado", "", "• já estava certo"
+                try:
+                    candidatas = [t for t in tarefas.get(item["sgm"], [])
+                                  if estado_e_encerrado(t["estado"]) and t["fechado"]
+                                  and t["fechado"] >= CORRIGIR_ENCERRADOS_DESDE]
+                    if not candidatas:
+                        motivo = "nenhuma tarefa encerrada desde " + CORRIGIR_ENCERRADOS_DESDE.strftime("%d/%m")
+                        texto_log = f"• {motivo}"
+                    feitas = []
+                    for t in candidatas:
+                        novo = termino_correto(t)
+                        if novo is None:
+                            continue
+                        antes = t["termino"]
+                        gravar_termino(page, t, novo)
+                        feitas.append(f"{t['man']}: {antes:%d/%m %H:%M} → {novo:%d/%m %H:%M}")
+                        print(f"  {t['man']}: término {antes:%d/%m/%Y %H:%M} → {novo:%d/%m/%Y %H:%M} "
+                              f"(encerrado em {t['fechado']:%d/%m %H:%M})")
+                    status = (item.get("status_atual") or STATUS_CONCLUIDO).strip()
+                    if feitas:
+                        resultado, motivo = "ok", "; ".join(feitas)
+                        texto_log = "✔ término corrigido: " + motivo
+                        a_anotar.append((item, f"{status} · {STATUS_TERMINO_CORRIGIDO}"))
+                        corrigidos += 1
+                    elif candidatas:
+                        # encerrado desde a data de corte e já com o término certo (inclusive os corrigidos
+                        # numa rodada anterior que não chegou a anotar): marca para não reconferir
+                        a_anotar.append((item, f"{status} · {STATUS_TERMINO_CONFERIDO}"))
+                    falhas_seguidas = 0
+                except SessaoExpirada:
+                    sessao_caiu = True
+                    resultado, motivo, texto_log = "erro", "a sessão do ServiceNow expirou", "✘ sessão expirou"
+                except Exception as erro:
+                    resultado, motivo = "erro", motivo_amigavel(erro)
+                    texto_log = f"✘ falhou: {motivo}"
+                    falhas_seguidas += 1
+                    try:
+                        page.screenshot(path=str(ERROS_DIR / f"erro_termino_{item['sgm']}.png"))
+                    except Exception:
+                        pass
+                resultados.append({**item, "resultado": resultado, "motivo": motivo})
+                notificar("item_fim", n=n, total=len(alvo), sgm=item["sgm"], resultado=resultado,
+                          motivo=motivo, texto=texto_log)
+                if sessao_caiu:
+                    break
+                if falhas_seguidas >= 2 and corrigidos == 0:
+                    print("  Os dois primeiros falharam: parando para não insistir.")
+                    interrompido = True
+                    break
+                if resultado == "ok" and corrigidos == 1 and confirmar_primeiro is not None:
+                    if not confirmar_primeiro(f"{item['sgm']} — {motivo}"):
+                        interrompido = True
+                        break
+        finally:
+            try:
+                nao_anotados = anotar_tudo_no_fim(context, a_anotar, True, url_online, aba, local, notificar)
+            except Exception as erro:
+                print(f"  ⚠️  Não consegui anotar os Status: {resumir_erro(erro)}")
+                nao_anotados = [item["linha"] for item, _ in a_anotar]
+            try:
+                context.close()
+            except Exception:
+                pass
+    relatorio = None
+    if resultados:
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Correção do término"
+        ws.append(["Linha", "SGM", "Técnico", "Resultado", "Detalhe"])
+        nomes = {"ok": "Término corrigido", "ja_encerrado": "Já estava certo", "erro": "Falhou"}
+        for r in resultados:
+            ws.append([r["linha"], r["sgm"], r.get("tecnico", ""), nomes[r["resultado"]], r["motivo"]])
+        for col, larg in zip("ABCDE", (8, 13, 22, 18, 80)):
+            ws.column_dimensions[col].width = larg
+        relatorio = RESULTADOS_DIR / f"correcao_termino_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+        wb.save(relatorio)
+    contagem = {k: sum(1 for r in resultados if r["resultado"] == k) for k in ("ok", "ja_encerrado", "erro")}
+    return {"contagem": contagem, "relatorio": relatorio, "interrompido": interrompido,
+            "sessao_expirada": sessao_caiu, "nao_anotados": nao_anotados}
 
 
 def anotar_tudo_no_fim(context, a_anotar: list, online: bool, url_online, aba, local, notificar) -> list:

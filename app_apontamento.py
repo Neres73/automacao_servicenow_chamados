@@ -200,7 +200,11 @@ class Contador(ctk.CTkFrame):
         self.alvo = 0
         self.lbl = ctk.CTkLabel(self, text="0", font=fonte(24, "bold"), text_color=cor)
         self.lbl.pack(pady=(10, 0))
-        ctk.CTkLabel(self, text=legenda, font=fonte(12), text_color=cor).pack(pady=(0, 10))
+        self.lbl_legenda = ctk.CTkLabel(self, text=legenda, font=fonte(12), text_color=cor)
+        self.lbl_legenda.pack(pady=(0, 10))
+
+    def legenda(self, texto):
+        self.lbl_legenda.configure(text=texto)
 
     def definir(self, valor, animar=True):
         self.alvo = max(0, valor)
@@ -274,6 +278,9 @@ class App(ctk.CTk):
         self.online = cfg.get("online", True)
         self.linha_inicial = int(cfg.get("linha_inicial", motor.LINHA_INICIAL_PADRAO))
         self.puxar_forms = bool(cfg.get("puxar_forms", False))
+        self.so_puxados = bool(cfg.get("so_puxados", True))
+        self.ids_rodada = None              # IDs puxados do Forms nesta rodada (None = sem filtro)
+        self.fora_da_rodada = 0             # linhas pendentes que ficaram de fora por causa do filtro
         self.copia_online = None            # última cópia baixada da planilha online (para conferir)
         self.itens = []
         self.resumo = None
@@ -459,7 +466,23 @@ class App(ctk.CTk):
         desc.pack(anchor="w")
         self.rotulos_quebra.append((desc, 190))
 
-        separador(card).pack(fill="x", padx=PAD, pady=12)
+        # sub-opção do Forms: só aparece com a chave do Forms ligada
+        self.lin_so_puxados = linha(card)
+        self.ck_so_puxados = ctk.CTkCheckBox(
+            self.lin_so_puxados, text="Encerrar só os chamados puxados nesta rodada", font=fonte(12),
+            text_color=TEXTO, checkbox_width=18, checkbox_height=18, border_width=2, corner_radius=4,
+            fg_color=AZUL, hover_color=AZUL, command=self._trocar_so_puxados)
+        if self.so_puxados:
+            self.ck_so_puxados.select()
+        self.ck_so_puxados.pack(anchor="w")
+        desc = ctk.CTkLabel(self.lin_so_puxados, font=fonte(11), text_color=SUAVE, anchor="w", justify="left",
+                            wraplength=420, text="Os que ficaram com ERRO ou CORRIGIR em rodadas anteriores esperam. "
+                                                 "Para tentar de novo, desmarque ou desligue o Forms.")
+        desc.pack(anchor="w", padx=(26, 0))
+        self.rotulos_quebra.append((desc, 120))
+        self.sep_forms = separador(card)
+        self.sep_forms.pack(fill="x", padx=PAD, pady=12)
+        self._mostrar_so_puxados()
 
         lin = linha(card)
         lin.pack(fill="x", padx=PAD, pady=(0, 16))
@@ -475,6 +498,22 @@ class App(ctk.CTk):
                                  "estão OK. Demora mais; use de vez em quando, para revisar.")
         desc.pack(anchor="w")
         self.rotulos_quebra.append((desc, 70))
+
+        separador(card).pack(fill="x", padx=PAD, pady=(0, 12))
+        lin = linha(card)
+        lin.pack(fill="x", padx=PAD, pady=(0, 16))
+        self.btn_corrigir = botao_secundario(lin, "Corrigir", self._corrigir_terminos, width=100, height=32)
+        self.btn_corrigir.pack(side="right")
+        textos = linha(lin)
+        textos.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(textos, text="Corrigir o término real dos já encerrados", font=fonte(13), text_color=TEXTO,
+                     anchor="w", height=22).pack(anchor="w")
+        desc = ctk.CTkLabel(textos, font=fonte(11), text_color=SUAVE, anchor="w", justify="left", wraplength=540,
+                            text="Para as linhas \"OK - encerrado\" a partir da linha inicial: põe o término real "
+                                 "no dia em que o chamado foi encerrado (sábado e domingo ficam no próprio dia). "
+                                 "Só muda o término; para depois do primeiro para você conferir.")
+        desc.pack(anchor="w")
+        self.rotulos_quebra.append((desc, 120))
 
     def _montar_andamento(self):
         """Cartão do andamento: fica escondido até algo rodar e aparece no topo, acima da planilha."""
@@ -617,6 +656,7 @@ class App(ctk.CTk):
             return
         if depois is None:
             self.parar.clear()            # só conferir: nada da rodada anterior deve interferir
+            self.ids_rodada = None
         if self._ler_linha_inicial() is None:
             return
 
@@ -650,6 +690,14 @@ class App(ctk.CTk):
                 caminho, notificar=lambda ev, **d: avisos.append(d.get("texto", "")),
                 aba=motor.ABA_PLANILHA_ONLINE if self.online else None,
                 linha_inicial=self.linha_inicial if self.online else None)
+            self.fora_da_rodada = 0
+            if self.ids_rodada is not None and not self._varredura():
+                pendentes = [i for i in self.itens if not i["ja_concluido"]]
+                self.itens = motor.filtrar_rodada(self.itens, self.ids_rodada)
+                self.fora_da_rodada = len(pendentes) - sum(1 for i in self.itens if not i["ja_concluido"])
+                if self.fora_da_rodada:
+                    avisos.append(f"Só os chamados puxados do Forms nesta rodada. {self.fora_da_rodada} linha(s) "
+                                  "pendente(s) de antes (ERRO / CORRIGIR) ficam para outra rodada.")
             self.resumo = motor.resumo_da_planilha(self.itens, varredura=self._varredura())
         except Exception as erro:
             self.itens, self.resumo = [], None
@@ -718,7 +766,8 @@ class App(ctk.CTk):
 
     def _salvar(self):
         salvar_config({"planilha": self.planilha, "ja_logou": self.ja_logou, "online": self.online,
-                       "linha_inicial": self.linha_inicial, "puxar_forms": self.puxar_forms})
+                       "linha_inicial": self.linha_inicial, "puxar_forms": self.puxar_forms,
+                       "so_puxados": self.so_puxados})
 
     def _quando_livre(self, funcao):
         """Chama `funcao` só quando o trabalho anterior (thread) terminou de vez."""
@@ -742,6 +791,18 @@ class App(ctk.CTk):
     # ---------- Forms ----------
     def _trocar_puxar_forms(self):
         self.puxar_forms = bool(self.sw_forms.get())
+        self._mostrar_so_puxados()
+        self._salvar()
+
+    def _mostrar_so_puxados(self):
+        """A sub-opção "só os puxados" só faz sentido com o Forms ligado."""
+        if self.puxar_forms:
+            self.lin_so_puxados.pack(fill="x", padx=PAD, pady=(10, 0), before=self.sep_forms)
+        else:
+            self.lin_so_puxados.pack_forget()
+
+    def _trocar_so_puxados(self):
+        self.so_puxados = bool(self.ck_so_puxados.get())
         self._salvar()
 
     def _puxar_forms(self, depois=None):
@@ -801,6 +862,8 @@ class App(ctk.CTk):
             DialogoAviso(self, "Parado", "Parei a seu pedido.\n\nO que já tinha sido copiado fica na planilha "
                          "e nada mais foi apagado do Forms. Na próxima vez, ele continua de onde parou.")
             return
+        if depois and self.so_puxados:
+            self.ids_rodada = list(final.get("ids_escritos") or [])     # só esses serão encerrados
         partes = [f"{final['novas']} resposta(s) nova(s) copiada(s) para a planilha"
                   if final["novas"] else "Nenhuma resposta nova no Forms"]
         if final["nao_escritas"]:
@@ -849,6 +912,11 @@ class App(ctk.CTk):
         self._travar(False)
         self._mostrar_planilha()
         self._parar_andamento_forms("Não consegui puxar do Forms", motivo, cor=VERMELHO)
+        if depois and self.so_puxados:
+            DialogoAviso(self, "Não consegui puxar do Forms",
+                         f"{motivo}\n\nNada foi apagado do Forms e nada foi encerrado (está marcado para encerrar "
+                         "só os chamados puxados nesta rodada).")
+            return
         if depois:
             if DialogoConfirmar(self, "Não consegui puxar do Forms",
                                 f"{motivo}\n\nNada foi apagado do Forms. Seguir só com o que já está na planilha?",
@@ -880,6 +948,7 @@ class App(ctk.CTk):
         # novo clique em "Encerrar": esquece o "Parar" da rodada anterior (senão a conferência
         # da planilha via o pedido antigo e parava antes de começar)
         self.parar.clear()
+        self.ids_rodada = None
         if self.online:
             conferir_e_rodar = lambda: self._conferir_online(depois=self._rodar_conferido)
             if self.puxar_forms:
@@ -897,9 +966,20 @@ class App(ctk.CTk):
         if not self.resumo:
             return
         r = self.resumo
+        if not r["prontos"] and self.ids_rodada is not None:
+            texto = "Nenhum chamado novo veio do Forms nesta rodada."
+            if r["invalidos"]:
+                texto = f"Os {len(r['invalidos'])} chamado(s) puxados nesta rodada têm dados para corrigir na planilha."
+            if self.fora_da_rodada:
+                texto += (f"\n\n{self.fora_da_rodada} linha(s) pendente(s) de rodadas anteriores ficaram de fora; "
+                          "para tentar de novo, desmarque \"Encerrar só os chamados puxados nesta rodada\".")
+            self._parar_andamento_forms("Nada para encerrar", texto.split("\n\n")[0], cor=AMARELO)
+            DialogoAviso(self, "Nada para encerrar", texto)
+            return
         if not r["prontos"]:
             texto = "Todos os chamados da planilha já foram concluídos." if not r["invalidos"] else \
                     f"Os {len(r['invalidos'])} chamados restantes têm dados para corrigir na planilha."
+            self._parar_andamento_forms("Nada para encerrar", texto, cor=AMARELO)
             DialogoAviso(self, "Nada para encerrar", texto)
             return
         if not self.ja_logou and not DialogoConfirmar(
@@ -919,16 +999,23 @@ class App(ctk.CTk):
                 f"(~{max(1, len(r['prontos']) * 15 // 60)} min).", sim="Fazer a varredura", nao="Voltar",
                 altura=240).resultado:
             return
+        so_rodada = self.ids_rodada is not None and not self._varredura()
         if self.online and not self._varredura() and not DialogoConfirmar(
-                self, f"Encerrar {len(r['prontos'])} chamado(s)?",
-                f"Da linha {self.linha_inicial} em diante, na aba “{motor.ABA_PLANILHA_ONLINE}”. O resultado de "
-                "cada um vai para a coluna Status da planilha online.", sim="Encerrar", nao="Voltar").resultado:
+                self, f"Encerrar {len(r['prontos'])} chamado(s)" + (" puxados agora?" if so_rodada else "?"),
+                ("Só os que vieram do Forms nesta rodada" +
+                 (f"; {self.fora_da_rodada} pendente(s) de antes ficam para outra rodada. " if self.fora_da_rodada
+                  else ". ") if so_rodada else
+                 f"Da linha {self.linha_inicial} em diante, na aba “{motor.ABA_PLANILHA_ONLINE}”. ") +
+                "O resultado de cada um vai para a coluna Status da planilha online.",
+                sim="Encerrar", nao="Voltar").resultado:
             return
 
         self._preparar()
         planilha = self.planilha
         args = dict(online=True, aba=motor.ABA_PLANILHA_ONLINE, linha_inicial=self.linha_inicial,
-                    varredura=self._varredura()) if self.online else dict(caminho_planilha=planilha)
+                    varredura=self._varredura(),
+                    somente_ids=None if self._varredura() else self.ids_rodada) \
+            if self.online else dict(caminho_planilha=planilha)
 
         def trabalho():
             try:
@@ -943,6 +1030,8 @@ class App(ctk.CTk):
 
     def _preparar(self):
         self.parar.clear()
+        for ct, texto in zip(self.contadores, ("encerrados", "já estavam encerrados", "falharam")):
+            ct.legenda(texto)
         self.contagem = {"ok": 0, "ja_encerrado": 0, "erro": 0}
         for ct in self.contadores:
             ct.definir(0, animar=False)
@@ -971,6 +1060,7 @@ class App(ctk.CTk):
         estado = "disabled" if travar else "normal"
         for b in (self.btn_principal, self.btn_planilha, self.btn_login, self.btn_reler,
                   self.seg_fonte, self.ent_linha, self.btn_conferir, self.sw_forms, self.btn_forms,
+                  self.btn_corrigir,
                   self.ck_varredura):
             b.configure(state=estado)
         for bloco in self.blocos_resumo:
@@ -1032,6 +1122,8 @@ class App(ctk.CTk):
             self._responder(dado)
         elif tipo == "fim":
             self._finalizar(dado)
+        elif tipo == "fim_correcao":
+            self._correcao_terminou(dado)
         elif tipo == "falhou":
             self._falhou(dado)
         elif tipo == "conferido":
@@ -1085,7 +1177,7 @@ class App(ctk.CTk):
             textos = {"ok": ("✔ encerrado", "ok"), "ja_encerrado": ("• já estava encerrado", None),
                       "erro": (f"✘ falhou: {dados.get('motivo', '')}", "erro")}
             texto, tag = textos[dados["resultado"]]
-            self._log(f"  {texto}\n", tag)
+            self._log(f"  {dados.get('texto') or texto}\n", tag)
             self._estimar_termino(dados["n"], dados["total"])
         elif evento == "anotando":
             self.lbl_titulo.configure(text="Anotando o Status na planilha")
@@ -1112,6 +1204,15 @@ class App(ctk.CTk):
         self.lbl_sub.configure(text=f"{atual}   ·   Termina por volta das {hora}")
 
     def _responder(self, pedido):
+        if pedido["tipo"] == "conferir_correcao":
+            self._chamar_atencao()
+            pedido["resposta"] = DialogoConfirmar(
+                self, "Confira o primeiro chamado",
+                f"Corrigi {pedido['dados']['texto']}.\n\nAbra esse chamado no ServiceNow e veja se o término real "
+                "ficou certo. Se estiver, continue com os outros.",
+                sim="Continuar", nao="Parar aqui", altura=260).resultado
+            pedido["evento"].set()
+            return
         if pedido["tipo"] == "login":
             DialogoConfirmar(self, "Faça o login",
                              "Abriram duas janelas. Na primeira, entre no ServiceNow e na conta Microsoft da empresa "
@@ -1123,6 +1224,7 @@ class App(ctk.CTk):
 
     def _finalizar(self, final):
         self._encerrar_execucao()
+        self.ids_rodada = None              # o filtro vale só para a rodada que acabou
         if self._varredura() and not final.get("interrompido"):
             self.ck_varredura.deselect()
         c = final["contagem"]
@@ -1181,6 +1283,80 @@ class App(ctk.CTk):
             self._atualizar_dica()
         else:
             self._analisar_planilha()
+        self._chamar_atencao()
+
+    # ---------- correção do término real ----------
+    def _corrigir_terminos(self):
+        if self.thread and self.thread.is_alive():
+            return
+        if not self.online:
+            DialogoAviso(self, "Só na planilha online",
+                         "A correção usa a planilha online (é nela que fica o Status). Mude para \"Online\".")
+            return
+        linha_inicial = self._ler_linha_inicial()
+        if linha_inicial is None:
+            return
+        if not DialogoConfirmar(
+                self, "Corrigir o término real?",
+                f"Vou pegar as linhas \"OK - encerrado\" da linha {linha_inicial} em diante e, no ServiceNow, "
+                "mudar SÓ o término real para o dia em que cada chamado foi encerrado (atendimento de sábado ou "
+                f"domingo fica no próprio dia). Só mexo nos encerrados desde "
+                f"{motor.CORRIGIR_ENCERRADOS_DESDE:%d/%m/%Y}.\n\nDepois do primeiro, paro para você conferir.",
+                sim="Corrigir", nao="Voltar", altura=280).resultado:
+            return
+        self._preparar()
+        self.fase = "corrigir"
+        for ct, texto in zip(self.contadores, ("corrigidos", "já estavam certos", "falharam")):
+            ct.legenda(texto)
+        self.lbl_titulo.configure(text="Corrigindo o término real...")
+
+        def trabalho():
+            try:
+                final = motor.corrigir_terminos(
+                    notificar=notificar_tela, parar=self.parar, aba=motor.ABA_PLANILHA_ONLINE,
+                    linha_inicial=linha_inicial,
+                    confirmar_primeiro=lambda texto: esperar_resposta_da_tela("conferir_correcao", texto=texto))
+                fila_ui.put(("fim_correcao", final))
+            except Exception as erro:
+                traceback.print_exc()
+                fila_ui.put(("falhou", motor.motivo_amigavel(erro)))
+
+        self.thread = threading.Thread(target=trabalho, daemon=True)
+        self.thread.start()
+
+    def _correcao_terminou(self, final):
+        self._encerrar_execucao()
+        c = final["contagem"]
+        self.ultimo_resultado = final
+        self.ct_ok.definir(c["ok"])
+        self.ct_ja.definir(c["ja_encerrado"])
+        self.ct_erro.definir(c["erro"])
+        resumo = f"{c['ok']} corrigido(s), {c['ja_encerrado']} já estavam certos"
+        if c["erro"]:
+            resumo += f", {c['erro']} falharam (motivo no relatório)"
+        if final.get("sessao_expirada"):
+            self.barra.configure(progress_color=AMARELO)
+            self.lbl_titulo.configure(text="A sessão do ServiceNow expirou")
+            self.lbl_sub.configure(text=resumo + ". Entre de novo e clique em Corrigir: os já corrigidos são pulados.")
+        elif final.get("interrompido"):
+            self.barra.configure(progress_color=AMARELO)
+            self.lbl_titulo.configure(text="Correção parada")
+            self.lbl_sub.configure(text=resumo + ". Clique em Corrigir de novo para continuar: "
+                                                 "os já corrigidos são pulados.")
+        else:
+            self.alvo_barra = 1.0
+            self.barra.configure(progress_color=AMARELO if c["erro"] else VERDE)
+            self.lbl_titulo.configure(text="Correção terminada" + ("" if c["erro"] else "  ✓"))
+            self.lbl_sub.configure(text=resumo + ".")
+        if c["erro"]:
+            self.btn_prints.pack(side="right", padx=8)
+        if final.get("nao_anotados"):
+            DialogoAviso(self, "Alguns status não foram anotados",
+                         f"As linhas {', '.join(map(str, final['nao_anotados'][:10]))} não receberam "
+                         "\"término corrigido\" na planilha. O resultado está no relatório.")
+        self.resumo = None
+        self._arrumar_planilha()
+        self._atualizar_dica()
         self._chamar_atencao()
 
     def _falhou(self, motivo):
